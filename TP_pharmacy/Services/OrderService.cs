@@ -1,5 +1,6 @@
 using System.Data;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using TP_pharmacy.Data;
 using TP_pharmacy.Models;
@@ -8,8 +9,10 @@ namespace TP_pharmacy.Services;
 
 public class BusinessException(string message) : Exception(message);
 
-public class OrderService(PharmacyDbContext db)
+public class OrderService(PharmacyDbContext db, ILogger<OrderService>? logger = null)
 {
+    private ILogger<OrderService> Logger => logger ?? NullLogger<OrderService>.Instance;
+
     private async Task<T> WriteAsync<T>(Func<Task<T>> action)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
@@ -31,6 +34,8 @@ public class OrderService(PharmacyDbContext db)
 
     public Task<Order> CreateAsync(string customerId, int pharmacyId, int bonusAmount) => WriteAsync(async () =>
     {
+        Logger.LogInformation("Начато создание заказа. CustomerId = {CustomerId}, PharmacyId = {PharmacyId}", customerId, pharmacyId);
+        
         var cart = await db.Carts.Include(c => c.CartItems).ThenInclude(i => i.Product)
             .FirstOrDefaultAsync(c => c.CustomerId == customerId);
         if (cart == null || cart.CartItems.Count == 0) throw new BusinessException("Корзина пуста.");
@@ -56,22 +61,57 @@ public class OrderService(PharmacyDbContext db)
                 Type = TransactionType.Spent, Description = "Оплата интернет-заказа" });
         }
         db.Orders.Add(order); db.CartItems.RemoveRange(cart.CartItems);
+        
+        Logger.LogInformation(
+            "Заказ успешно создан. OrderId={OrderId}, CustomerId={CustomerId}, TotalCost={TotalCost}",
+            order.Id,
+            customerId,
+            order.TotalCost);
+        
         return order;
     });
 
     public Task<bool> CancelAsync(string customerId, int orderId) => WriteAsync(async () =>
     {
+        Logger.LogInformation(
+            "Начата отмена заказа. CustomerId={CustomerId}, OrderId={OrderId}",
+            customerId,
+            orderId);
+        
         var order = await db.Orders.Include(o => o.ReservedStocks).ThenInclude(s => s.Stock)
             .FirstOrDefaultAsync(o => o.Id == orderId && o.CustomerId == customerId);
         if (order == null) return false;
-        await CancelOrderAsync(order);
+        if (order.Status is not (OrderStatus.Pending or OrderStatus.Processing or OrderStatus.Ready))
+            throw new BusinessException("Завершённый или уже отменённый заказ нельзя отменить.");
+        if (order.ReservedStocks.Count == 0) throw new BusinessException("У заказа нет данных о резервировании партий. Требуется проверка менеджером.");
+        foreach (var reservation in order.ReservedStocks) reservation.Stock.Quantity += reservation.Quantity;
+        if (order.BonusSpent > 0)
+        {
+            var card = await db.DiscountCards.SingleAsync(c => c.CustomerId == order.CustomerId);
+            card.BonusBalance += order.BonusSpent;
+            db.BonusTransactions.Add(new BonusTransaction { DiscountCardId = card.Id, Amount = order.BonusSpent,
+                Type = TransactionType.Earned, Description = $"Возврат бонусов за отменённый заказ №{order.Id}" });
+        }
+        order.Status = OrderStatus.Cancelled;
+        
+        Logger.LogInformation(
+            "Заказ отменён. OrderId={OrderId}, Возвращено бонусов={BonusAmount}",
+            order.Id,
+            order.BonusSpent);
+        
         return true;
     });
 
-    private async Task CancelOrderAsync(Order order)
+    public Task<bool> CancelBySellerAsync(string sellerId, int orderId) => WriteAsync(async () =>
     {
-        if (!order.Status.CanCancel()) throw new BusinessException("Завершённый или уже отменённый заказ нельзя отменить.");
-        if (order.ReservedStocks.Count == 0) throw new BusinessException("У заказа нет данных о резервировании партий. Требуется проверка менеджером.");
+        var seller = await db.Sellers.FindAsync(sellerId);
+        if (seller == null) return false;
+        var order = await db.Orders.Include(o => o.ReservedStocks).ThenInclude(s => s.Stock)
+            .FirstOrDefaultAsync(o => o.Id == orderId && o.PharmacyId == seller.PharmacyId);
+        if (order == null) return false;
+        if (order.Status is not (OrderStatus.Pending or OrderStatus.Processing or OrderStatus.Ready))
+            throw new BusinessException("Завершённый или уже отменённый заказ нельзя отменить.");
+        if (order.ReservedStocks.Count == 0) throw new BusinessException("У заказа нет данных о резервировании партий.");
         foreach (var reservation in order.ReservedStocks) reservation.Stock.Quantity += reservation.Quantity;
         if (order.BonusSpent > 0)
         {
@@ -96,13 +136,27 @@ public class OrderService(PharmacyDbContext db)
 
     public Task<bool> AdvanceAsync(string sellerId, int orderId, OrderStatus next) => WriteAsync(async () =>
     {
+        Logger.LogInformation(
+            "Изменение статуса заказа. SellerId={SellerId}, OrderId={OrderId}, NewStatus={NewStatus}",
+            sellerId,
+            orderId,
+            next);
+        
         var seller = await db.Sellers.FindAsync(sellerId);
         if (seller == null) return false;
         var order = await db.Orders.FirstOrDefaultAsync(o => o.Id == orderId && o.PharmacyId == seller.PharmacyId);
         if (order == null) return false;
         var allowed = (order.Status, next) is (OrderStatus.Pending, OrderStatus.Processing) or
             (OrderStatus.Processing, OrderStatus.Ready) or (OrderStatus.Ready, OrderStatus.Completed);
-        if (!allowed) throw new BusinessException("Недопустимый переход статуса заказа.");
+        if (!allowed)
+        {
+            Logger.LogWarning(
+                "Отклонён недопустимый переход статуса. OrderId={OrderId}, CurrentStatus={CurrentStatus}, RequestedStatus={RequestedStatus}",
+                order.Id,
+                order.Status,
+                next);
+            throw new BusinessException("Недопустимый переход статуса заказа.");
+        }
         order.Status = next;
         if (next == OrderStatus.Completed)
         {
@@ -110,11 +164,23 @@ public class OrderService(PharmacyDbContext db)
             var card = await db.DiscountCards.SingleOrDefaultAsync(c => c.CustomerId == order.CustomerId);
             if (card != null) EarnBonuses(card, order.TotalCost, $"Начисление за завершённый заказ №{order.Id}");
         }
+        
+        Logger.LogInformation(
+            "Статус заказа изменён. OrderId={OrderId}, Status={Status}",
+            order.Id,
+            order.Status);
+        
         return true;
     });
 
     public Task<Purchase> SellAsync(string sellerId, int productId, int quantity, string? phone, int? prescriptionId, int bonusAmount = 0) => WriteAsync(async () =>
     {
+        Logger.LogInformation(
+            "Начата продажа товара. SellerId={SellerId}, ProductId={ProductId}, Quantity={Quantity}",
+            sellerId,
+            productId,
+            quantity);
+        
         var seller = await db.Sellers.FindAsync(sellerId) ?? throw new BusinessException("Продавец не найден.");
         var product = await db.Products.FindAsync(productId) ?? throw new BusinessException("Товар не найден.");
         if (quantity < 1 || quantity > 10000) throw new BusinessException("Количество должно быть от 1 до 10000.");
@@ -122,14 +188,14 @@ public class OrderService(PharmacyDbContext db)
         DiscountCard? card = null;
         if (!string.IsNullOrWhiteSpace(phone))
         {
-            var normalized = NormalizePhone(phone);
+            var normalizedPhone = NormalizePhone(phone);
             var cards = await db.DiscountCards.Include(c => c.Customer).ThenInclude(c => c.User).ToListAsync();
-            var matches = cards.Where(c => NormalizePhone(c.Customer.User.PhoneNumber) == normalized).ToList();
-            if (matches.Count > 1) throw new BusinessException("Телефон привязан к нескольким картам. Уточните данные покупателя.");
+            var matches = cards.Where(c => NormalizePhone(c.Customer.User.PhoneNumber) == normalizedPhone).ToList();
+            if (matches.Count > 1) throw new BusinessException("Телефон привязан к нескольким бонусным картам. Уточните данные покупателя.");
             card = matches.SingleOrDefault();
         }
         if (bonusAmount < 0 || bonusAmount > Math.Floor(total / 2) || bonusAmount > (card?.BonusBalance ?? 0))
-            throw new BusinessException("Списание превышает баланс карты или 50% стоимости продажи. Проверьте телефон покупателя.");
+            throw new BusinessException("Списание превышает баланс бонусной карты или 50% стоимости продажи.");
         if (product.RequiresPrescription)
         {
             var prescription = await db.Prescriptions.FindAsync(prescriptionId ?? 0);
@@ -148,7 +214,6 @@ public class OrderService(PharmacyDbContext db)
         db.Purchases.Add(purchase);
         if (card != null)
         {
-            // Obtain the sale ID inside the same transaction for an auditable description.
             await db.SaveChangesAsync();
             if (bonusAmount > 0)
             {
@@ -158,6 +223,13 @@ public class OrderService(PharmacyDbContext db)
             }
             EarnBonuses(card, purchase.TotalCost, $"Начисление за завершённую продажу №{purchase.Id}");
         }
+        
+        Logger.LogInformation(
+            "Продажа завершена. PurchaseId={PurchaseId}, ProductId={ProductId}, TotalCost={TotalCost}",
+            purchase.Id,
+            productId,
+            purchase.TotalCost);
+        
         return purchase;
     });
 
@@ -190,5 +262,20 @@ public class OrderService(PharmacyDbContext db)
             if (quantity == 0) break;
         }
         return allocations;
+    }
+
+    private void EarnBonuses(DiscountCard card, decimal paid, string description)
+    {
+        var amount = (int)Math.Floor(paid * 0.05m);
+        if (amount <= 0) return;
+        card.BonusBalance += amount;
+        db.BonusTransactions.Add(new BonusTransaction { DiscountCardId = card.Id, Amount = amount,
+            Type = TransactionType.Earned, Description = description });
+    }
+
+    private static string NormalizePhone(string? phone)
+    {
+        var digits = new string((phone ?? "").Where(char.IsDigit).ToArray());
+        return digits.Length == 11 && digits[0] == '8' ? "7" + digits[1..] : digits;
     }
 }

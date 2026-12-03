@@ -18,10 +18,8 @@ public static class DbInitializer
                 throw new InvalidOperationException(string.Join("; ", result.Errors.Select(e => e.Description)));
         }
         var config = services.GetRequiredService<IConfiguration>();
-        // ТЕСТОВЫЙ МЕНЕДЖЕР
-        // TODO: УДАЛИТЬ В ФИНАЛЬНОЙ ВЕРСИИ
-        var email = "test_manager@mail.com";
-        var password = "Password123";
+        var email = config["Bootstrap:Email"];
+        var password = config["Bootstrap:Password"];
         if (string.IsNullOrWhiteSpace(email) || string.IsNullOrWhiteSpace(password)) return;
         var users = services.GetRequiredService<UserManager<User>>();
         if (await users.FindByEmailAsync(email) != null) return;
