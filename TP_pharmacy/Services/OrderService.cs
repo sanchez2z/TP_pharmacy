@@ -121,6 +121,16 @@ public class OrderService(PharmacyDbContext db, ILogger<OrderService>? logger = 
                 Type = TransactionType.Earned, Description = $"Возврат бонусов за отменённый заказ №{order.Id}" });
         }
         order.Status = OrderStatus.Cancelled;
+    }
+
+    public Task<bool> CancelBySellerAsync(string sellerId, int orderId) => WriteAsync(async () =>
+    {
+        var seller = await db.Sellers.FindAsync(sellerId);
+        if (seller == null) return false;
+        var order = await db.Orders.Include(o => o.ReservedStocks).ThenInclude(s => s.Stock)
+            .FirstOrDefaultAsync(o => o.Id == orderId && o.PharmacyId == seller.PharmacyId);
+        if (order == null) return false;
+        await CancelOrderAsync(order);
         return true;
     });
 
@@ -222,6 +232,21 @@ public class OrderService(PharmacyDbContext db, ILogger<OrderService>? logger = 
         
         return purchase;
     });
+
+    private void EarnBonuses(DiscountCard card, decimal paid, string description)
+    {
+        var amount = (int)Math.Floor(paid * 0.05m);
+        if (amount == 0) return;
+        card.BonusBalance += amount;
+        db.BonusTransactions.Add(new BonusTransaction { DiscountCardId = card.Id, Amount = amount,
+            Type = TransactionType.Earned, Description = description });
+    }
+
+    private static string NormalizePhone(string? phone)
+    {
+        var digits = new string((phone ?? "").Where(char.IsDigit).ToArray());
+        return digits.Length == 11 && digits[0] == '8' ? "7" + digits[1..] : digits;
+    }
 
     private async Task<List<(Stock Stock, int Quantity)>> TakeStockAsync(int pharmacyId, int productId, int quantity)
     {
