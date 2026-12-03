@@ -21,7 +21,8 @@
     </ItemGroup>
 
     <ItemGroup>
-        <ProjectReference Include="..\TP_pharmacy\TP_pharmacy.csproj" />
+      <ProjectReference Include="..\TP_pharmacy\TP_pharmacy.csproj" />
+      <ProjectReference Include="..\PharmacyReports\PharmacyReports.csproj" />
     </ItemGroup>
 
     <ItemGroup>

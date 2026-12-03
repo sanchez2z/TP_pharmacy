@@ -5,5 +5,5 @@
 @if (Model.Orders.Count == 0) { <p>Заказов пока нет.</p> }
 @foreach (var o in Model.Orders)
 {
-    <p><a asp-page="./Details" asp-route-id="@o.Id">Заказ №@o.Id</a> — @o.CreatedAt.ToLocalTime().ToString("g"), @o.Pharmacy.Address, @o.Status, @o.TotalCost.ToString("N2") ₽</p>
+    <p><a asp-page="./Details" asp-route-id="@o.Id">Заказ №@o.Id</a> — @o.CreatedAt.ToLocalTime().ToString("g"), @o.Pharmacy.Address, @(o.Status switch { TP_pharmacy.Models.OrderStatus.Pending => "Новый", TP_pharmacy.Models.OrderStatus.Processing => "В обработке", TP_pharmacy.Models.OrderStatus.Ready => "Готов к выдаче", TP_pharmacy.Models.OrderStatus.Completed => "Завершён", _ => "Отменён" }), @o.TotalCost.ToString("N2") ₽</p>
 }

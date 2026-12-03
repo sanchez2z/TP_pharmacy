@@ -35,10 +35,10 @@ public static class SalesReportCalculator
         IEnumerable<SaleRecord> sales)
     {
         return sales
-            .GroupBy(s => s.ProductName)
+            .GroupBy(s => (s.ProductName, s.Category))
             .Select(group => new SaleRecord(
-                group.Key,
-                group.First().Category,
+                group.Key.ProductName,
+                group.Key.Category,
                 group.Sum(s => s.Quantity),
                 group.Sum(s => s.TotalCost)))
             .OrderByDescending(s => s.Quantity)

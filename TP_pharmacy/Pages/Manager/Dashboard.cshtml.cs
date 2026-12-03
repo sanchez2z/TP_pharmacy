@@ -31,20 +31,23 @@ public class ManagerDashboardModel : PageModel
         StocksCount = await _context.Stocks.CountAsync();
         EmployeesCount = await _context.Sellers.CountAsync();
 
-        var sales = await _context.Purchases
+        var purchases = await _context.Purchases
             .AsNoTracking()
             .Include(p => p.PurchaseItems)
             .ThenInclude(item => item.Product)
+            .ToListAsync();
+
+        var sales = purchases
             .SelectMany(p => p.PurchaseItems.Select(item => new SaleRecord(
                 item.Product.Name,
                 item.Product.Category,
                 item.Quantity,
                 item.Price * item.Quantity)))
-            .ToListAsync();
+            .ToList();
 
-        Revenue = SalesReportCalculator.CalculateRevenue(sales);
+        Revenue = purchases.Sum(p => p.TotalCost);
         SoldItems = SalesReportCalculator.CalculateSoldItems(sales);
-        AverageCheck = SalesReportCalculator.CalculateAverageCheck(sales);
+        AverageCheck = purchases.Count == 0 ? 0 : purchases.Average(p => p.TotalCost);
         BestSellingProduct = SalesReportCalculator.FindBestSellingProduct(sales);
 
         LowStockProductsCount = await _context.Stocks

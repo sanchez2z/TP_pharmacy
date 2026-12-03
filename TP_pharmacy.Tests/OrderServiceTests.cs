@@ -7,8 +7,6 @@ using TP_pharmacy.Services;
 
 namespace TP_pharmacy.Tests;
 
-//TODO: починить юнит-тесты
-
 [TestFixture]
 [NonParallelizable]
 public class OrderServiceTests
@@ -191,6 +189,37 @@ public class OrderServiceTests
                 Assert.That(saved.CompletedAt, Is.InRange(before, DateTime.UtcNow));
             else Assert.That(saved.CompletedAt, Is.Null);
         }
+    }
+
+    [Test, Category("03_Bonuses")]
+    public async Task Advance_Completion_EarnsFivePercentOfPaidAmount()
+    {
+        var order = await AddOrder(OrderStatus.Ready);
+        order.TotalCost = 200m;
+        await db.SaveChangesAsync();
+
+        Assert.That(await service.AdvanceAsync("seller", order.Id, OrderStatus.Completed), Is.True);
+        db.ChangeTracker.Clear();
+
+        Assert.That((await db.DiscountCards.SingleAsync()).BonusBalance, Is.EqualTo(110));
+        var transaction = await db.BonusTransactions.SingleAsync();
+        Assert.That(transaction.Amount, Is.EqualTo(10));
+        Assert.That(transaction.Type, Is.EqualTo(TransactionType.Earned));
+    }
+
+    [Test, Category("04_Cancellation")]
+    public async Task Cancel_ReadyOrder_RestoresStockAndSpentBonuses()
+    {
+        var order = await service.CreateAsync("customer", 1, 50);
+        await service.AdvanceAsync("seller", order.Id, OrderStatus.Processing);
+        await service.AdvanceAsync("seller", order.Id, OrderStatus.Ready);
+
+        Assert.That(await service.CancelAsync("customer", order.Id), Is.True);
+        db.ChangeTracker.Clear();
+
+        Assert.That((await db.Orders.SingleAsync()).Status, Is.EqualTo(OrderStatus.Cancelled));
+        Assert.That((await db.Stocks.SingleAsync()).Quantity, Is.EqualTo(10));
+        Assert.That((await db.DiscountCards.SingleAsync()).BonusBalance, Is.EqualTo(100));
     }
 
     [Test, Category("05_Statuses")]
